@@ -1,10 +1,11 @@
 """Real-time webcam traffic sign recognition client (Bonus Part 1).
 
-Captures frames from the webcam, applies the shared OpenCV CLAHE preprocessing
-on a center ROI, sends the frame to the FastAPI `/predict` endpoint, and
-displays the top-3 predictions and inference latency live on screen.
+Captures frames from the webcam at full FPS, applies the shared OpenCV CLAHE
+preprocessing on a center ROI, and sends frames to the FastAPI `/predict`
+endpoint in a background thread so the camera feed stays smooth.
 """
 import argparse
+import threading
 import time
 import cv2
 import requests
@@ -30,6 +31,35 @@ def main():
     if not cap.isOpened():
         raise RuntimeError(f"Could not open webcam index {args.camera}")
 
+    state = {"lines": ["Starting..."], "busy": False, "last_fail": 0.0}
+    lock = threading.Lock()
+
+    def infer_async(roi_bgr):
+        try:
+            roi_clahe = apply_clahe_bgr(roi_bgr)
+            _, encoded = cv2.imencode(".jpg", roi_clahe)
+            t0 = time.time()
+            resp = requests.post(
+                args.url,
+                params={"model_name": args.model},
+                files={"file": ("frame.jpg", encoded.tobytes(), "image/jpeg")},
+                timeout=0.5,
+            )
+            latency_ms = (time.time() - t0) * 1000
+            if resp.ok:
+                preds = resp.json().get("predictions", [])[:3]
+                lines = [f"{p['class']}: {p['confidence']*100:.1f}%" for p in preds]
+                lines.append(f"Latency: {latency_ms:.0f} ms")
+            else:
+                lines = [f"API Error: {resp.status_code}"]
+        except requests.RequestException:
+            lines = ["API offline (start api/app.py)"]
+            with lock:
+                state["last_fail"] = time.time()
+        with lock:
+            state["lines"] = lines
+            state["busy"] = False
+
     print(f"Streaming from camera {args.camera} -> {args.url} (press 'q' to quit)")
     while True:
         ret, frame = cap.read()
@@ -40,33 +70,17 @@ def main():
         size = min(h, w) // 2
         x1, y1 = (w - size) // 2, (h - size) // 2
         x2, y2 = x1 + size, y1 + size
-        roi = frame[y1:y2, x1:x2]
 
-        # Shared OpenCV preprocessing
-        roi_clahe = apply_clahe_bgr(roi)
-        _, encoded = cv2.imencode(".jpg", roi_clahe)
+        with lock:
+            can_send = not state["busy"] and (time.time() - state["last_fail"] > 1.0)
+            overlay_lines = list(state["lines"])
+            if can_send:
+                state["busy"] = True
 
-        t0 = time.time()
-        overlay_lines = []
-        try:
-            resp = requests.post(
-                args.url,
-                params={"model_name": args.model},
-                files={"file": ("frame.jpg", encoded.tobytes(), "image/jpeg")},
-                timeout=1.5,
-            )
-            latency_ms = (time.time() - t0) * 1000
-            if resp.ok:
-                data = resp.json()
-                preds = data.get("predictions", [])[:3]
-                overlay_lines = [f"{p['class']}: {p['confidence']*100:.1f}%" for p in preds]
-                overlay_lines.append(f"Latency: {latency_ms:.0f} ms")
-            else:
-                overlay_lines = [f"API Error: {resp.status_code}"]
-        except requests.RequestException:
-            overlay_lines = ["API offline (start api/app.py)"]
+        if can_send:
+            roi = frame[y1:y2, x1:x2].copy()
+            threading.Thread(target=infer_async, args=(roi,), daemon=True).start()
 
-        # Draw ROI box and predictions
         cv2.rectangle(frame, (x1, y1), (x2, y2), (15, 118, 110), 2)
         for i, line in enumerate(overlay_lines):
             cv2.putText(frame, line, (15, 30 + i * 28), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (0, 255, 0), 2)
